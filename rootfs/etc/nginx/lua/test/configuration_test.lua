@@ -57,6 +57,31 @@ describe("Configuration", function()
   end)
 
   describe("Backends", function()
+    it("rejects a mirrored request without changing the shared dictionary", function()
+      local existing_backends = cjson.encode(get_backends())
+      ngx.shared.configuration_data:set("backends", existing_backends)
+      ngx.var.http_x_ingress_nginx_mirror = "1"
+      ngx.var.request_method = "POST"
+      ngx.var.request_uri = "/configuration/backends"
+
+      assert.has_no.errors(configuration.call)
+      assert.same(ngx.HTTP_FORBIDDEN, ngx.status)
+      assert.same(existing_backends, ngx.shared.configuration_data:get("backends"))
+    end)
+
+    it("rejects a request whose mirror header has a value other than 1", function()
+      local existing_backends = cjson.encode(get_backends())
+      ngx.shared.configuration_data:set("backends", existing_backends)
+      ngx.req.get_body_data = function() return "[]" end
+      ngx.var.http_x_ingress_nginx_mirror = "1, 1"
+      ngx.var.request_method = "POST"
+      ngx.var.request_uri = "/configuration/backends"
+
+      assert.has_no.errors(configuration.call)
+      assert.same(ngx.HTTP_FORBIDDEN, ngx.status)
+      assert.same(existing_backends, ngx.shared.configuration_data:get("backends"))
+    end)
+
     context("Request method is neither GET nor POST", function()
       it("sends 'Only POST and GET requests are allowed!' in the response body", function()
         ngx.var.request_method = "PUT"
@@ -100,9 +125,86 @@ describe("Configuration", function()
       end)
 
       it("stores the posted backends on the shared dictionary", function()
-        -- Encoding backends since comparing tables fail due to reference comparison
         assert.has_no.errors(configuration.call)
-        assert.equal(ngx.shared.configuration_data:get("backends"), cjson.encode(get_backends()))
+        local stored_backends = cjson.decode(ngx.shared.configuration_data:get("backends"))
+        assert.same(get_backends(), stored_backends)
+      end)
+
+      it("rejects an object payload without overwriting the shared dictionary", function()
+        local existing_backends = cjson.encode(get_backends())
+        ngx.shared.configuration_data:set("backends", existing_backends)
+        ngx.req.get_body_data = function()
+          return [[{"malformed":true,"source":"invalid-payload"}]]
+        end
+
+        assert.has_no.errors(configuration.call)
+        assert.same(ngx.HTTP_BAD_REQUEST, ngx.status)
+        assert.same(existing_backends, ngx.shared.configuration_data:get("backends"))
+      end)
+
+      it("rejects an empty object without clearing the shared dictionary", function()
+        local existing_backends = cjson.encode(get_backends())
+        ngx.shared.configuration_data:set("backends", existing_backends)
+        ngx.req.get_body_data = function() return "{}" end
+
+        assert.has_no.errors(configuration.call)
+        assert.same(ngx.HTTP_BAD_REQUEST, ngx.status)
+        assert.same(existing_backends, ngx.shared.configuration_data:get("backends"))
+      end)
+
+      it("accepts and preserves an empty backend array", function()
+        ngx.req.get_body_data = function() return "[]" end
+
+        assert.has_no.errors(configuration.call)
+        assert.same(ngx.HTTP_CREATED, ngx.status)
+        assert.same("[]", ngx.shared.configuration_data:get("backends"))
+      end)
+
+      it("accepts a backend without endpoints", function()
+        local raw_backends = [[ [{"name":"backend-without-endpoints"}] ]]
+        ngx.req.get_body_data = function() return raw_backends end
+
+        assert.has_no.errors(configuration.call)
+        assert.same(ngx.HTTP_CREATED, ngx.status)
+        assert.same(raw_backends, ngx.shared.configuration_data:get("backends"))
+      end)
+
+      local invalid_endpoints = {
+        { "a number", [[ [{"name":"backend","endpoints":3}] ]] },
+        { "a string", [[ [{"name":"backend","endpoints":"10.0.0.1"}] ]] },
+        { "a list with an entry that is not an object", [[ [{"name":"backend","endpoints":[3]}] ]] },
+        { "an empty object", [[ [{"name":"backend","endpoints":{}}] ]] },
+        { "an object of endpoints",
+          [[ [{"name":"backend","endpoints":{"x":{"address":"10.0.0.1","port":"8080"}}}] ]] },
+        { "a list with an entry without an address",
+          [[ [{"name":"backend","endpoints":[{"port":"8080"}]}] ]] },
+        { "a list with an entry whose address is not a string",
+          [[ [{"name":"backend","endpoints":[{"address":10,"port":"8080"}]}] ]] },
+        { "a list with an entry whose port is not a string",
+          [[ [{"name":"backend","endpoints":[{"address":"10.0.0.1","port":{}}]}] ]] },
+      }
+
+      for _, case in ipairs(invalid_endpoints) do
+        it("rejects a backend whose endpoints are " .. case[1] .. ", keeping the stored backends",
+           function()
+          local existing_backends = cjson.encode(get_backends())
+          ngx.shared.configuration_data:set("backends", existing_backends)
+          ngx.req.get_body_data = function() return case[2] end
+
+          assert.has_no.errors(configuration.call)
+          assert.same(ngx.HTTP_BAD_REQUEST, ngx.status)
+          assert.same(existing_backends, ngx.shared.configuration_data:get("backends"))
+        end)
+      end
+
+      it("rejects malformed JSON without overwriting the shared dictionary", function()
+        local existing_backends = cjson.encode(get_backends())
+        ngx.shared.configuration_data:set("backends", existing_backends)
+        ngx.req.get_body_data = function() return "not-json" end
+
+        assert.has_no.errors(configuration.call)
+        assert.same(ngx.HTTP_BAD_REQUEST, ngx.status)
+        assert.same(existing_backends, ngx.shared.configuration_data:get("backends"))
       end)
 
       context("Failed to read request body", function()
@@ -164,6 +266,61 @@ describe("Configuration", function()
     end)
   end)
 
+  describe("Mirrored requests to the other /configuration paths", function()
+    local UUID = "2ea8adb5-8ebb-4b14-a79b-0cdcd892e884"
+
+    before_each(function()
+      ngx.var.http_x_ingress_nginx_mirror = "1"
+    end)
+
+    it("rejects POST /configuration/servers without changing certificate dictionaries", function()
+      certificate_servers:set("existing-host", UUID)
+      certificate_data:set(UUID, "pemCertKey")
+      ngx.req.get_body_data = function()
+        return cjson.encode({
+          servers = { ["existing-host"] = "-1", ["new-host"] = UUID },
+          certificates = { [UUID] = "replacement" },
+        })
+      end
+      ngx.var.request_method = "POST"
+      ngx.var.request_uri = "/configuration/servers"
+
+      assert.has_no.errors(configuration.call)
+      assert.same(ngx.HTTP_FORBIDDEN, ngx.status)
+      assert.same(UUID, certificate_servers:get("existing-host"))
+      assert.same(nil, certificate_servers:get("new-host"))
+      assert.same("pemCertKey", certificate_data:get(UUID))
+    end)
+
+    it("rejects POST /configuration/general without changing the shared dictionary", function()
+      local existing_general = cjson.encode({ controllerPodsCount = 1 })
+      ngx.shared.configuration_data:set("general", existing_general)
+      ngx.req.get_body_data = function()
+        return cjson.encode({ controllerPodsCount = 2 })
+      end
+      ngx.var.request_method = "POST"
+      ngx.var.request_uri = "/configuration/general"
+
+      assert.has_no.errors(configuration.call)
+      assert.same(ngx.HTTP_FORBIDDEN, ngx.status)
+      assert.same(existing_general, ngx.shared.configuration_data:get("general"))
+    end)
+
+    it("rejects GET /configuration/certs without sending a certificate", function()
+      certificate_servers:set("existing-host", UUID)
+      certificate_data:set(UUID, "pemCertKey")
+      ngx.req.get_uri_args = function() return { hostname = "existing-host" } end
+      ngx.var.request_method = "GET"
+      ngx.var.request_uri = "/configuration/certs?hostname=existing-host"
+      ngx.var.uri = "/configuration/certs"
+
+      local s = spy.on(ngx, "print")
+      assert.has_no.errors(configuration.call)
+      assert.same(ngx.HTTP_FORBIDDEN, ngx.status)
+      assert.spy(s).was_not_called()
+    end)
+  end)
+
   describe("handle_servers()", function()
     local UUID = "2ea8adb5-8ebb-4b14-a79b-0cdcd892e884"
 
@@ -183,6 +340,21 @@ describe("Configuration", function()
       assert.has_no.errors(configuration.handle_servers)
       assert.spy(s).was_called_with("Only POST requests are allowed!")
       assert.same(ngx.status, ngx.HTTP_BAD_REQUEST)
+    end)
+
+    it("rejects malformed configuration without changing certificate dictionaries", function()
+      certificate_servers:set("existing-host", UUID)
+      certificate_data:set(UUID, "pemCertKey")
+      mock_ssl_configuration({
+        servers = { ["malformed-host"] = true },
+        certificates = { [UUID] = "replacement" }
+      })
+
+      assert.has_no.errors(configuration.handle_servers)
+      assert.same(ngx.HTTP_BAD_REQUEST, ngx.status)
+      assert.same(UUID, certificate_servers:get("existing-host"))
+      assert.same(nil, certificate_servers:get("malformed-host"))
+      assert.same("pemCertKey", certificate_data:get(UUID))
     end)
 
     it("should not delete ocsp_response_cache if certificate remain the same", function()

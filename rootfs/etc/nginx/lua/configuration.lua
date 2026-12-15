@@ -1,11 +1,18 @@
 local cjson = require("cjson.safe")
 
+-- A decoder of its own for checking the backends payload: it marks every
+-- decoded JSON array with cjson.array_mt, so that an array can be told from
+-- an object, also when both are empty. The shared module is left as it is.
+local cjson_with_arrays = cjson.new()
+cjson_with_arrays.decode_array_with_array_mt(true)
+
 local io = io
 local ngx = ngx
 local tostring = tostring
 local string = string
 local table = table
 local pairs = pairs
+local type = type
 
 -- this is the Lua representation of Configuration struct in internal/ingress/types.go
 local configuration_data = ngx.shared.configuration_data
@@ -62,6 +69,60 @@ local function get_pem_cert(hostname)
   return certificate_data:get(uid)
 end
 
+local function is_string_map(value)
+  if type(value) ~= "table" then
+    return false
+  end
+
+  for key, item in pairs(value) do
+    if type(key) ~= "string" or type(item) ~= "string" then
+      return false
+    end
+  end
+
+  return true
+end
+
+-- The controller leaves out the endpoints of a backend that has none
+-- (`omitempty`), and sends them otherwise as a JSON array of objects, each
+-- with a string address and port. The balancer takes the length of the
+-- endpoints and reads both fields of each one.
+local function is_valid_endpoints(endpoints)
+  if endpoints == nil then
+    return true
+  end
+  if type(endpoints) ~= "table" or getmetatable(endpoints) ~= cjson_with_arrays.array_mt then
+    return false
+  end
+
+  for _, endpoint in pairs(endpoints) do
+    if type(endpoint) ~= "table" or type(endpoint.address) ~= "string" or
+       type(endpoint.port) ~= "string" then
+      return false
+    end
+  end
+
+  return true
+end
+
+local function is_valid_backends(raw_value, value)
+  -- cjson decodes both an empty object and an empty array to an empty table.
+  if not string.match(raw_value, "^%s*%[") or type(value) ~= "table" then
+    return false
+  end
+
+  for _, backend in pairs(value) do
+    if type(backend) ~= "table" or type(backend.name) ~= "string" or backend.name == "" then
+      return false
+    end
+    if not is_valid_endpoints(backend.endpoints) then
+      return false
+    end
+  end
+
+  return true
+end
+
 local function handle_servers()
   if ngx.var.request_method ~= "POST" then
     ngx.status = ngx.HTTP_BAD_REQUEST
@@ -74,6 +135,13 @@ local function handle_servers()
   local configuration, err = cjson.decode(raw_configuration)
   if not configuration then
     ngx.log(ngx.ERR, "could not parse configuration: ", err)
+    ngx.status = ngx.HTTP_BAD_REQUEST
+    return
+  end
+
+  if type(configuration) ~= "table" or not is_string_map(configuration.servers) or
+      not is_string_map(configuration.certificates) then
+    ngx.log(ngx.ERR, "invalid configuration: servers and certificates must be string maps")
     ngx.status = ngx.HTTP_BAD_REQUEST
     return
   end
@@ -193,14 +261,23 @@ local function handle_backends()
     return
   end
 
-  local backends = fetch_request_body()
-  if not backends then
+  local raw_backends = fetch_request_body()
+  if not raw_backends then
     ngx.log(ngx.ERR, "dynamic-configuration: unable to read valid request body")
     ngx.status = ngx.HTTP_BAD_REQUEST
     return
   end
 
-  local success, err = configuration_data:set("backends", backends)
+  local backends, decode_err = cjson_with_arrays.decode(raw_backends)
+  if not backends or not is_valid_backends(raw_backends, backends) then
+    ngx.log(ngx.ERR, "dynamic-configuration: rejecting invalid backends payload: " ..
+                    tostring(decode_err or "not an array of named backend objects, each with " ..
+                             "an array of endpoints that have a string address and port"))
+    ngx.status = ngx.HTTP_BAD_REQUEST
+    return
+  end
+
+  local success, err = configuration_data:set("backends", raw_backends)
   if not success then
     ngx.log(ngx.ERR, "dynamic-configuration: error updating configuration: " .. tostring(err))
     ngx.status = ngx.HTTP_BAD_REQUEST
@@ -221,6 +298,11 @@ local function handle_backends()
 end
 
 function _M.call()
+  if ngx.var.http_x_ingress_nginx_mirror ~= nil then
+    ngx.status = ngx.HTTP_FORBIDDEN
+    return
+  end
+
   if ngx.var.request_method ~= "POST" and ngx.var.request_method ~= "GET" then
     ngx.status = ngx.HTTP_BAD_REQUEST
     ngx.print("Only POST and GET requests are allowed!")
